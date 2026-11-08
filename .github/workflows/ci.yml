@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # 运行.py 默认按本机路径找编译器与宿主（G:\dswork\...），CI 上要靠这两个环境变量
+      - name: 检出 light 编译器与 lightharness 宿主
+        run: |
+          git clone --depth 1 https://gitcode.com/skywalk163/light.git ../light \
+            || git clone --depth 1 https://github.com/skywalk163/light.git ../light
+          git clone --depth 1 https://gitcode.com/skywalk163/lightharness.git ../lightharness \
+            || git clone --depth 1 https://github.com/skywalk163/lightharness.git ../lightharness
+          # 运行.py 里是 G:\dswork\... 的 Windows 默认值，这里指回仓库同级目录
+          echo "LIGHT_MERGE=$PWD/../light" >> "$GITHUB_ENV"
+          echo "LIGHTHARNESS=$PWD/../lightharness" >> "$GITHUB_ENV"
+
+      - name: 冒烟
+        run: bash smoke.sh

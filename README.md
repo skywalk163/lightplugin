@@ -17,16 +17,18 @@
 
 ## 仓库与远端
 
-本目录是**独立 git 仓**（不是 monorepo 子仓），分支 `main`，三个远端同步：
+本目录是**独立 git 仓**（不是 monorepo 子仓），分支 `main`。本地实际配置的远端如下
+（`git remote -v` 实测，原文写的「三个远端」是把三个地址当成三个 remote，名称也不对）：
 
-| 远端 | 地址 |
-|---|---|
-| gitea | http://192.168.1.5:3000/skywalk/lightplugin.git |
-| github | https://github.com/skywalk163/lightplugin.git |
-| gitcode | https://gitcode.com/skywalk163/lightplugin.git |
+| 远端名 | 地址 | 状态 |
+|---|---|---|
+| `gitea` | http://192.168.1.5:3000/skywalk/lightplugin.git | ✅ 已配 |
+| `gitcode` | https://gitcode.com/skywalk163/lightplugin.git | ✅ 已配 |
+| `github` | https://github.com/skywalk163/lightplugin.git | ✅ 已配（同名远端存在，主机 `skywalk163/lightplugin` 可达） |
+| `origin` | 同 `gitea` | ⚠️ 别名：hive 的 `take/land` 只认 `origin`，本机为取卡补的；不用于日常推送 |
 
 ```bash
-git push gitea main && git push github main && git push gitcode main
+git push gitea main && git push gitcode main && git push github main
 ```
 
 ## 为什么是"复刻"而不是"直接用"
