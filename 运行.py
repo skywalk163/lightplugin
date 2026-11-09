@@ -12,28 +12,65 @@ lightplugin 运行器
     python 运行.py 插件/异步作业轮询/异步作业轮询.light [参数...]
     python 运行.py 插件/异步作业轮询/测试_异步作业轮询.light
 
-环境变量:
-    LIGHT_MERGE     光明编译器（语言本体）路径，默认 G:\\dswork\\duan-light-merge\\light-merge
-    LIGHTHARNESS    宿主项目路径，默认 G:\\dswork\\duan-light-merge\\lightharness
-    HARNESS_ROOT    工具可见的项目根（安全沙箱根），默认宿主项目路径
+路径解析（默认值一律按本文件所在位置推导兄弟仓，跨平台一致，不含盘符绝对路径）:
+    LIGHT_MERGE     光明编译器（语言本体）。默认依次尝试兄弟目录
+                    ../light、../light-merge，取第一个存在的。
+    LIGHTHARNESS    宿主项目。默认兄弟目录 ../lightharness。
+    两者都可用同名环境变量显式覆盖（优先级最高）。
+    HARNESS_ROOT    工具可见的项目根（安全沙箱根），默认宿主项目路径。
+    目录找不到时会打印全部候选路径并提示用环境变量指路，不静默退出。
 """
 import os
 import sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PLUGINS = os.path.join(ROOT, '插件')
+_PARENT = os.path.dirname(ROOT)
 
-LIGHT_MERGE = os.environ.get('LIGHT_MERGE', r'G:\dswork\duan-light-merge\light-merge')
-LIGHTHARNESS = os.environ.get('LIGHTHARNESS', r'G:\dswork\duan-light-merge\lightharness')
+
+def _resolve_sibling(env_key, candidates):
+    """解析一个兄弟仓目录，返回 (路径或 None, 试过的候选路径列表)。
+
+    优先级：同名环境变量 > 按候选顺序取第一个存在的目录。
+    这里只解析、不 exit —— 让调用方一次列出全部候选路径再给出可读的报错。
+    """
+    override = os.environ.get(env_key)
+    if override:
+        return override, [override]
+    for p in candidates:
+        if os.path.isdir(p):
+            return p, list(candidates)
+    return None, list(candidates)
+
+
+_LIGHT_MERGE_CANDIDATES = [
+    os.path.join(_PARENT, 'light'),
+    os.path.join(_PARENT, 'light-merge'),
+]
+_LIGHTHARNESS_CANDIDATES = [
+    os.path.join(_PARENT, 'lightharness'),
+]
+
+LIGHT_MERGE, _LM_TRIED = _resolve_sibling('LIGHT_MERGE', _LIGHT_MERGE_CANDIDATES)
+LIGHTHARNESS, _LH_TRIED = _resolve_sibling('LIGHTHARNESS', _LIGHTHARNESS_CANDIDATES)
+
+_missing = []
+for _label, _env, _value, _tried in (
+        ('光明编译器', 'LIGHT_MERGE', LIGHT_MERGE, _LM_TRIED),
+        ('宿主项目', 'LIGHTHARNESS', LIGHTHARNESS, _LH_TRIED)):
+    if not _value or not os.path.isdir(_value):
+        _missing.append((_label, _env, _tried))
+if _missing:
+    print('错误: 找不到以下兄弟仓（默认值按本文件所在目录的父目录推导）:')
+    for _label, _env, _tried in _missing:
+        print('  %s（%s）: 依次试过 %s' % (_label, _env, '、'.join(_tried)))
+    print('请把兄弟仓放到上述候选位置，或用环境变量显式指定路径，例如:')
+    print('  LIGHT_MERGE=/path/to/light LIGHTHARNESS=/path/to/lightharness '
+          'python3 运行.py <入口.light>')
+    sys.exit(1)
 
 LH_SRC = os.path.join(LIGHTHARNESS, 'src')
 LH_STDLIB = os.path.join(LIGHTHARNESS, 'stdlib')
-
-for _label, _p in (('光明编译器', LIGHT_MERGE), ('宿主项目', LIGHTHARNESS)):
-    if not os.path.isdir(_p):
-        print('错误: 找不到%s（%s）' % (_label, _p))
-        sys.exit(1)
-
 
 def _plugin_search_dirs():
     """每个插件的一级目录都要入搜索路径 —— 否则插件之间无法互导
