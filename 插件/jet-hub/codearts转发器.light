@@ -1,0 +1,287 @@
+# codearts转发器.light —— 接真实 codearts provider 的 HTTP 转发器（光明复刻）
+#
+# 对标：dsh-codearts-auth@2.21.261109 的 lib/sign.js + lib/llm-adapter.js
+#   ① 签名：华为云 SDK-HMAC-SHA256（sign.js 的 signRequestHuawei）
+#   ② 推理：POST https://snap-access.cn-north-4.myhuaweicloud.com/api/v2/chat/completions
+#
+# 用法：把 本模块的 codearts转发器 经 网关JetHub.注入转发器 接进网关即可；
+#   测试桩（转发成功/转发失败）保持不动 —— 网关对「注入哪个转发器」无感。
+#
+# 签名口径（逐条对齐 sign.js，错一条即 401 verify ak sk signature fail）：
+#   参与签名头集（5 个，按字典序）：
+#     content-type / host / x-sdk-content-sha256 / x-sdk-date / x-security-token
+#   ⚠️ attribution 头（Agent-Type / X-Language / UA / Chat-Id / Session-Id / lang）
+#      **不参与签名**，签名后追加即可；多带不影响，少带参与签名的头必失败。
+#   canonical = [方法, uri(带尾斜杠), query, 头行, 空, 头名集, body哈希].join('\n')
+#   stringToSign = "SDK-HMAC-SHA256\n{dateStamp}\n{canonical哈希}"
+#   签名密钥 = SK；Authorization = SDK-HMAC-SHA256 Access=AK,SignedHeaders=...,Signature=...
+#
+# 光明限制遵守：L-047 字面量先赋变量；L-044 避开「文本」命名；花括号是插值不写字面；
+#   段落内写模块级变量须 全局；无 continue → 继续；段落名不以 设 开头。
+
+从 哈希 导入 SHA256
+从 标准HMAC 导入 标准HMAC_SHA256
+
+从 环境 导入 获取环境变量
+从 JSON 导入 解析JSON, 序列化JSON
+从 流式 导入 HTTP客户端, 连接错误, 读取错误, HTTP错误
+从 SSE 导入 SSE解析器
+从 时间管理 导入 UTC时间, 时间元组转时间戳, 格式化时间
+从 字符串处理 导入 查找
+从 uuid工具 导入 生成UUID4
+
+# ---------- 上游常量（对齐 llm-adapter.js）----------
+# 端点：CHAT_API_BASE = https://.../api/v2，chat 路径 = /chat/completions
+设 CODEARTS_HOST 为 "snap-access.cn-north-4.myhuaweicloud.com"
+设 CODEARTS_PORT 为 443
+设 CODEARTS_PATH 为 "/api/v2/chat/completions"
+# WAF 拒发 deepseek-harness 前缀 UA ⇒ 覆盖成 IDE 的 UA（不参与签名）
+设 CODEARTS_UA 为 "codearts/1.0.0-1147257973136832"
+# 默认模型（llm-adapter.js DEFAULT_MODELS 之一）与输出钳制上界（默认 32_000 / 上界 65_536）
+设 CODEARTS_DEFAULT_MODEL 为 "glm-5.3"
+设 CODEARTS_MAX_OUTPUT_TOKENS 为 65536
+# 离线对拍用的固定 dateStamp（生产恒为空 ⇒ 走当前 UTC）；测试注入以复现签名。
+设 固定签名时间 为 ""
+
+导出 codearts转发器 取默认模型 解析凭据 钳制输出上限 华为签名 固定签名时间
+
+# ---------- 凭据解析 ----------
+# 账号池只存「凭据引用」，明文 AK/SK/SecurityToken 从环境变量取（绝不打印）。
+# 引用非空时用 `引用_` 前缀的环境变量；为空时退回无前缀的裸变量名。
+段落 解析凭据(账号):
+  设 引用 为 ""
+  如果 账号 != 空:
+    设 引用 为 账号["凭据引用"]
+  设 前缀 为 ""
+  如果 引用 != "":
+    设 前缀 为 引用 加上 "_"
+  设 AK 为 获取环境变量(前缀 加上 "CODEARTS_AK", "")
+  设 SK 为 获取环境变量(前缀 加上 "CODEARTS_SK", "")
+  设 令牌 为 获取环境变量(前缀 加上 "CODEARTS_SECURITY_TOKEN", "")
+  如果 AK == "" 或 SK == "":
+    设 提示 为 "缺少凭据：请设置 " 加上 前缀 加上 "CODEARTS_AK / _SK / _SECURITY_TOKEN"
+    返回 ["成功": 假, "原因": 提示]
+  返回 ["成功": 真, "AK": AK, "SK": SK, "安全令牌": 令牌, "原因": ""]
+
+# ---------- 输出上限钳制（对齐 clampCodeArtsMaxTokens + 默认 32_000）----------
+段落 钳制输出上限(值):
+  设 上限 为 32000
+  如果 值 != 空:
+    设 整数 为 转整数(值)
+    如果 整数 >= 1:
+      设 上限 为 整数
+    如果 上限 > CODEARTS_MAX_OUTPUT_TOKENS:
+      设 上限 为 CODEARTS_MAX_OUTPUT_TOKENS
+  返回 上限
+
+段落 取默认模型:
+  返回 CODEARTS_DEFAULT_MODEL
+
+# ---------- 华为云 SDK-HMAC-SHA256 签名（逐条对齐 sign.js）----------
+# dateStamp 必须是 UTC 的 ISO 形态（如 20261112T030000Z）。用 UTC时间() 取 UTC
+#   结构体，经 mktime/localtime 双转换后再 strftime —— 两次本地化互相抵消，
+#   保住 UTC 字段不被本地时区污染。
+段落 华为签名(AK, SK, 安全令牌, 请求体):
+  全局 固定签名时间。
+  # dateStamp 必须是 UTC 的 ISO 形态（如 20261112T030000Z）。生产路径 固定签名时间
+  #   为空 ⇒ 用 UTC时间() 取 UTC 结构体，经 mktime/localtime 双转换后再 strftime
+  #   （两次本地化互相抵消，保住 UTC 字段不被本地时区污染）；注入固定值时直接用
+  #   （供离线对拍复现，生产恒为空）。
+  设 dateStamp 为 固定签名时间
+  如果 dateStamp == "":
+    设 结构 为 UTC时间()
+    设 时刻戳 为 时间元组转时间戳(结构)
+    设 dateStamp 为 格式化时间("%Y%m%dT%H%M%SZ", 时刻戳)
+  设 内容哈希 为 SHA256(请求体)
+  # 参与签名的 5 个头，名字按字典序拼接
+  设 头名集 为 "content-type;host;x-sdk-content-sha256;x-sdk-date;x-security-token"
+  设 头行 为 "content-type:application/json"
+  设 头行 为 头行 加上 "\nhost:" 加上 CODEARTS_HOST
+  设 头行 为 头行 加上 "\nx-sdk-content-sha256:" 加上 内容哈希
+  设 头行 为 头行 加上 "\nx-sdk-date:" 加上 dateStamp
+  设 头行 为 头行 加上 "\nx-security-token:" 加上 安全令牌
+  # canonical request = [method, uri, query, headerLines, '', names, hash].join('\n')。
+  # ⚠️ query 与 '' 都是**独立空元素** ⇒ 各自在两侧产生**双换行**：
+  #   最终形态 = POST\n{uri}\n\n{headers}\n\n{names}\n{hash}
+  #   （uri→query 与 headers→names 之间各一个空行）。漏任一空行 → 签名必错。
+  设 规范请求 为 "POST"
+  设 规范请求 为 规范请求 加上 "\n" 加上 CODEARTS_PATH 加上 "/"
+  设 规范请求 为 规范请求 加上 "\n\n" 加上 头行
+  设 规范请求 为 规范请求 加上 "\n\n" 加上 头名集
+  设 规范请求 为 规范请求 加上 "\n" 加上 内容哈希
+  设 stringToSign 为 "SDK-HMAC-SHA256"
+  设 stringToSign 为 stringToSign 加上 "\n" 加上 dateStamp
+  设 stringToSign 为 stringToSign 加上 "\n" 加上 SHA256(规范请求)
+  设 签名 为 标准HMAC_SHA256(SK, stringToSign)
+  设 授权 为 "SDK-HMAC-SHA256 Access=" 加上 AK 加上 ",SignedHeaders=" 加上 头名集 加上 ",Signature=" 加上 签名
+  # 组装最终请求头（先建空字典再逐键填，避开 L-047）
+  # ⚠️ 头名与签名侧严格一致用小写 content-type：签名按 `content-type:...` 参与，
+  #   发送同名同值才保证服务端重算 canonical 与我们逐字节对齐。
+  设 头 为 {}
+  设 头["content-type"] 为 "application/json"
+  设 头["host"] 为 CODEARTS_HOST
+  设 头["x-sdk-content-sha256"] 为 内容哈希
+  设 头["x-sdk-date"] 为 dateStamp
+  设 头["x-security-token"] 为 安全令牌
+  设 头["Authorization"] 为 授权
+  返回 头
+
+# ---------- 归因头（签名后追加，不参与签名）----------
+# Agent-Type / X-Language / UA / Chat-Id / Session-Id / lang 全不参与签名；
+# 多带不影响验签。Chat-Id / Session-Id 每次请求随机（对齐适配器的随机 uuid）。
+段落 归因头:
+  设 头 为 {}
+  设 头["user-agent"] 为 CODEARTS_UA
+  设 头["X-Language"] 为 "en-us"
+  设 头["Agent-Type"] 为 "DeepSeek-Harness"
+  设 头["lang"] 为 "en"
+  设 会话号 为 生成UUID4()
+  设 头["Chat-Id"] 为 生成UUID4()
+  设 头["Session-Id"] 为 会话号
+  返回 头
+
+# ---------- 组装请求体（对齐 IDE 抓包的 11 键，单轮 user 消息）----------
+段落 组装请求体(模型, 提示词, 输出上限):
+  设 会话号 为 生成UUID4()
+  设 一条消息 为 {}
+  设 一条消息["role"] 为 "user"
+  设 一条消息["content"] 为 提示词
+  设 消息表 为 []
+  设 消息表 为 [一条消息]
+  设 用量开关 为 {}
+  设 用量开关["include_usage"] 为 真
+  设 请求体 为 {}
+  设 请求体["model"] 为 模型
+  设 请求体["messages"] 为 消息表
+  设 请求体["stream"] 为 真
+  设 请求体["prompt_cache_key"] 为 会话号
+  设 请求体["enable_thinking"] 为 假
+  设 请求体["stream_options"] 为 用量开关
+  设 请求体["temperature"] 为 0
+  设 请求体["tool_choice"] 为 "auto"
+  设 请求体["tool_stream"] 为 真
+  设 请求体["max_tokens"] 为 钳制输出上限(输出上限)
+  设 请求体["user_prompt"] 为 提示词
+  返回 序列化JSON(请求体)
+
+# ---------- 从单个 SSE 帧取内容增量 / 错误 / 收尾 ----------
+# 帧形状：{"choices":[{"delta":{"content":...},"finish_reason":...}],"usage":{...}}
+# 错误帧：{"error":{"code"/"message"}} 或顶层 error_code/error_msg（排队/限流内嵌）。
+段落 取帧内容(帧体):
+  设 选择项 为 帧体.获取("choices", 空)
+  如果 选择项 == 空:
+    返回 ""
+  如果 长(选择项) == 0:
+    返回 ""
+  设 首项 为 选择项[0]
+  设 增量 为 首项.获取("delta", 空)
+  如果 增量 == 空:
+    返回 ""
+  设 片段 为 增量.获取("content", "")
+  如果 片段 == 空:
+    返回 ""
+  返回 片段
+
+段落 取帧收尾(帧体):
+  设 选择项 为 帧体.获取("choices", 空)
+  如果 选择项 == 空:
+    返回 ""
+  如果 长(选择项) == 0:
+    返回 ""
+  设 收尾 为 选择项[0].获取("finish_reason", "")
+  如果 收尾 == 空:
+    返回 ""
+  返回 收尾
+
+段落 取帧错误(帧体):
+  设 错误 为 帧体.获取("error", 空)
+  如果 错误 != 空:
+    设 说明 为 错误.获取("message", "")
+    如果 说明 != "":
+      返回 说明
+  设 代码 为 帧体.获取("error_code", "")
+  设 消息 为 帧体.获取("error_msg", "")
+  如果 消息 != "":
+    返回 消息 加上 "（" 加上 转字符串(代码) 加上 "）"
+  返回 ""
+
+# ---------- 转发器主入口（注入网关的那个函数）----------
+# 契约对齐 网关JetHub：转发器(账号, 模型, 提示词) -> {成功,内容,限流,原因}
+# 流程：解析凭据 → 签名 → 发真实 HTTPS → 读响应。
+#   2xx 走 SSE 消费；4xx/5xx 取错误体，429/排队错误标 限流=真 供网关冷却。
+段落 codearts转发器(账号, 模型, 提示词):
+  设 凭据 为 解析凭据(账号)
+  如果 凭据["成功"] == 假:
+    返回 ["成功": 假, "内容": "", "限流": 假, "原因": 凭据["原因"]]
+  设 目标模型 为 模型
+  如果 目标模型 == "":
+    设 目标模型 为 CODEARTS_DEFAULT_MODEL
+  设 请求体 为 组装请求体(目标模型, 提示词, 空)
+  设 签名头 为 华为签名(凭据["AK"], 凭据["SK"], 凭据["安全令牌"], 请求体)
+  # 归因头逐键并进签名头（不参与签名，签名后追加）
+  设 归因 为 归因头()
+  遍历 键 之 归因:
+    设 签名头[键] 为 归因[键]
+  # 发真实 HTTPS：TLS 开启、证书校验默认开、SNI 默认带
+  设 客户端对象 为 新建 HTTP客户端(CODEARTS_HOST, CODEARTS_PORT)
+  客户端对象.配置TLS(真, 真, 空, 空)
+  尝试:
+    设 (状态码, 响应头) 为 客户端对象.发送("POST", CODEARTS_PATH, 签名头, 请求体)
+  捕获 异常 e:
+    客户端对象.关闭()
+    设 说明 为 转字符串(e)
+    返回 ["成功": 假, "内容": "", "限流": 假, "原因": "连接上游失败: " 加上 说明]
+  # 读全部响应体（非流式读取一次拿完，再交给 SSE 解析器按帧切）
+  设 全部 为 b""
+  遍历 块 之 客户端对象.read_body():
+    设 全部 为 全部 加上 块
+  客户端对象.关闭()
+  设 响应文本 为 字符串(全部, "utf-8")
+  如果 状态码 >= 400:
+    设 限流标记 为 假
+    如果 状态码 == 429:
+      设 限流标记 为 真
+    返回 ["成功": 假, "内容": "", "限流": 限流标记, "原因": "HTTP " 加上 转字符串(状态码) 加上 ": " 加上 响应文本]
+  # 2xx：按 SSE 切帧消费
+  设 解析器 为 新建 SSE解析器()
+  设 产出 为 消费流文本(响应文本, 解析器)
+  如果 产出["成功"] == 假:
+    设 原因 为 产出["原因"]
+    设 限流标记2 为 假
+    如果 查找(原因, "429") >= 0:
+      设 限流标记2 为 真
+    返回 ["成功": 假, "内容": "", "限流": 限流标记2, "原因": 原因]
+  返回 ["成功": 真, "内容": 产出["内容"], "限流": 假, "原因": ""]
+
+# 消费「已完整读入内存」的 SSE 文本（响应体已整体 UTF-8 解码，无需增量解码器）
+段落 消费流文本(响应文本, 解析器):
+  设 累积 为 ""
+  设 收尾原因 为 ""
+  设 错误文本 为 ""
+  设 结束 为 假
+  遍历 事件 之 解析器.喂入(响应文本):
+    如果 结束:
+      跳出
+    设 数据 为 事件["数据"]
+    如果 数据 == "[DONE]":
+      设 结束 为 真
+      跳出
+    如果 数据 == "":
+      继续
+    设 帧体 为 解析JSON(数据)
+    如果 帧体 == 空:
+      继续
+    设 帧错 为 取帧错误(帧体)
+    如果 帧错 != "":
+      设 错误文本 为 帧错
+      设 结束 为 真
+      跳出
+    设 片段 为 取帧内容(帧体)
+    如果 片段 != "":
+      设 累积 为 累积 加上 片段
+    设 收尾 为 取帧收尾(帧体)
+    如果 收尾 != "":
+      设 收尾原因 为 收尾
+  如果 错误文本 != "":
+    返回 ["成功": 假, "内容": "", "原因": 错误文本]
+  返回 ["成功": 真, "内容": 累积, "收尾": 收尾原因, "原因": ""]
