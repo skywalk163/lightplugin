@@ -2,16 +2,38 @@
 // host.mjs —— DSH 插件桥 Node 侧车唯一入口
 //
 //   node host.mjs probe --profile <绝对profile目录> [--plugins a,b] [--disabled x,y]
+//                       [--host-modules d1,d2] [--auto-stub-services]
+//                       [--apply-timeout <ms>] [--quiet-plugin-stderr]
 //   node host.mjs serve --profile <绝对profile目录> [--plugins a,b] [--disabled x,y]
+//                       [--host-modules d1,d2] [--auto-stub-services]
+//                       [--apply-timeout <ms>] [--quiet-plugin-stderr]
 //
-// probe：加载 profile 里的 dsh 插件，stdout 输出单个 JSON 清单（ok/protocol/profile/plugins/tools/errors）。
+// probe：加载 profile 里的 dsh 插件，stdout 输出单个 JSON 清单
+//        （ok/protocol/profile/hostModules/plugins/tools/errors/durationMs）。
 // serve：以 MCP stdio（JSON-RPC 2.0 逐行）暴露已注册工具；stdout 严格只写协议行，日志一律走 stderr。
+//
+// 环境变量 DSH_BRIDGE_HOST_MODULES 与 --host-modules 同义（逗号或 path.delimiter 分隔）。
 
 import readline from 'node:readline';
 import { loadProfile, runCleanups, truncateReason } from './compat.mjs';
 
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 const SERVER_INFO = { name: 'dsh-bridge', version: '1.0.0' };
+const PROBE_DEFAULT_APPLY_TIMEOUT_MS = 8000;
+const SERVE_DEFAULT_APPLY_TIMEOUT_MS = 0;
+
+// host 自己的输出通道：quiet 模式下插件 stderr 被接管，host 的 usage/fatal 仍走这里。
+const rawStderrWrite = process.stderr.write.bind(process.stderr);
+let pluginStderrBytes = 0;
+let restoreQuietStderr = null;
+
+function hostStderr(text) {
+  try {
+    rawStderrWrite(text);
+  } catch {
+    // ignore
+  }
+}
 
 // 插件里的 console.log/info/debug 绝不能污染协议流 —— 加载任何插件前就重定向到 stderr。
 function redirectConsoleToStderr() {
@@ -21,6 +43,52 @@ function redirectConsoleToStderr() {
   console.log = write;
   console.info = write;
   console.debug = write;
+}
+
+// --quiet-plugin-stderr：拦截插件来源的 stderr（console.* / ctx.logger / 插件直接 process.stderr.write），
+// 只计数不输出；host 自己的消息走 rawStderrWrite。
+function installQuietStderr() {
+  if (restoreQuietStderr) return;
+  const original = process.stderr.write.bind(process.stderr);
+  const intercepted = function (chunk, encoding, callback) {
+    let enc = encoding;
+    let cb = callback;
+    if (typeof enc === 'function') {
+      cb = enc;
+      enc = undefined;
+    }
+    let bytes = 0;
+    try {
+      if (typeof chunk === 'string') {
+        bytes = Buffer.byteLength(chunk, typeof enc === 'string' ? enc : 'utf8');
+      } else if (chunk && typeof chunk.byteLength === 'number') {
+        bytes = chunk.byteLength;
+      } else {
+        bytes = Buffer.byteLength(String(chunk));
+      }
+    } catch {
+      bytes = 0;
+    }
+    pluginStderrBytes += bytes;
+    if (typeof cb === 'function') {
+      try {
+        cb();
+      } catch {
+        // ignore
+      }
+    }
+    return true;
+  };
+  process.stderr.write = intercepted;
+  const write = (...args) => {
+    process.stderr.write(args.map((a) => (typeof a === 'string' ? a : safeInspect(a))).join(' ') + '\n');
+  };
+  console.warn = write;
+  console.error = write;
+  restoreQuietStderr = () => {
+    process.stderr.write = original;
+    restoreQuietStderr = null;
+  };
 }
 
 function safeInspect(value) {
@@ -51,7 +119,15 @@ function splitList(value) {
 
 function parseArgs(argv) {
   const command = argv[0] || '';
-  const options = { profile: '', plugins: [], disabled: [] };
+  const options = {
+    profile: '',
+    plugins: [],
+    disabled: [],
+    hostModules: [],
+    autoStubServices: false,
+    applyTimeoutMs: null,
+    quietPluginStderr: false,
+  };
   for (let i = 1; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--profile') {
@@ -69,6 +145,22 @@ function parseArgs(argv) {
       i += 1;
     } else if (arg.startsWith('--disabled=')) {
       options.disabled = splitList(arg.slice('--disabled='.length));
+    } else if (arg === '--host-modules') {
+      options.hostModules.push(...splitList(argv[i + 1]));
+      i += 1;
+    } else if (arg.startsWith('--host-modules=')) {
+      options.hostModules.push(...splitList(arg.slice('--host-modules='.length)));
+    } else if (arg === '--auto-stub-services') {
+      options.autoStubServices = true;
+    } else if (arg === '--apply-timeout') {
+      const parsed = Number(argv[i + 1]);
+      if (Number.isFinite(parsed) && parsed >= 0) options.applyTimeoutMs = Math.trunc(parsed);
+      i += 1;
+    } else if (arg.startsWith('--apply-timeout=')) {
+      const parsed = Number(arg.slice('--apply-timeout='.length));
+      if (Number.isFinite(parsed) && parsed >= 0) options.applyTimeoutMs = Math.trunc(parsed);
+    } else if (arg === '--quiet-plugin-stderr') {
+      options.quietPluginStderr = true;
     }
   }
   return { command, options };
@@ -110,8 +202,19 @@ function normalizeContent(rendered, fallbackValue) {
 async function runProbe(options) {
   const loaded = await loadProfile(options);
   const report = loaded.report ?? loaded;
-  process.stdout.write(JSON.stringify(report) + '\n');
-  process.exitCode = report.ok ? 0 : 1;
+  if (options.quietPluginStderr) {
+    report.pluginStderrBytes = pluginStderrBytes;
+    if (restoreQuietStderr) restoreQuietStderr();
+  }
+  const code = report.ok ? 0 : 1;
+  const payload = JSON.stringify(report) + '\n';
+  // 输出写回调后强制退出：插件留下的 ref'd interval / server 不得把 probe 挂住。
+  const fallback = setTimeout(() => process.exit(code), 5000);
+  if (typeof fallback.unref === 'function') fallback.unref();
+  process.stdout.write(payload, () => {
+    clearTimeout(fallback);
+    process.exit(code);
+  });
 }
 
 function errorResponse(id, code, message) {
@@ -120,7 +223,10 @@ function errorResponse(id, code, message) {
 
 async function runServe(options) {
   if (!options.profile) {
-    process.stderr.write('usage: node host.mjs serve --profile <profile-dir> [--plugins a,b] [--disabled x,y]\n');
+    hostStderr(
+      'usage: node host.mjs serve --profile <profile-dir> [--plugins a,b] [--disabled x,y] ' +
+        '[--host-modules d1,d2] [--auto-stub-services] [--apply-timeout <ms>] [--quiet-plugin-stderr]\n'
+    );
     process.exitCode = 2;
     return;
   }
@@ -128,7 +234,7 @@ async function runServe(options) {
   const loaded = await loadProfile(options);
   const report = loaded.report ?? loaded;
   if (!report.ok) {
-    process.stderr.write(JSON.stringify(report) + '\n');
+    hostStderr(JSON.stringify(report) + '\n');
     process.exitCode = 1;
     return;
   }
@@ -285,7 +391,7 @@ async function runServe(options) {
     try {
       await handleMessage(message);
     } catch (err) {
-      process.stderr.write(`[dsh-bridge] message handler error: ${truncateReason(err)}\n`);
+      hostStderr(`[dsh-bridge] message handler error: ${truncateReason(err)}\n`);
       if (message && typeof message === 'object' && Object.prototype.hasOwnProperty.call(message, 'id')) {
         send({ jsonrpc: '2.0', id: message.id ?? null, error: { code: -32603, message: 'Internal error' } });
       }
@@ -333,6 +439,13 @@ async function runServe(options) {
 async function main() {
   redirectConsoleToStderr();
   const { command, options } = parseArgs(process.argv.slice(2));
+  if (command === 'probe' || command === 'serve') {
+    if (options.applyTimeoutMs === null) {
+      options.applyTimeoutMs =
+        command === 'probe' ? PROBE_DEFAULT_APPLY_TIMEOUT_MS : SERVE_DEFAULT_APPLY_TIMEOUT_MS;
+    }
+  }
+  if (options.quietPluginStderr) installQuietStderr();
   if (command === 'probe') {
     await runProbe(options);
     return;
@@ -341,15 +454,19 @@ async function main() {
     await runServe(options);
     return;
   }
-  process.stderr.write(
+  hostStderr(
     'usage:\n' +
       '  node host.mjs probe --profile <profile-dir> [--plugins a,b] [--disabled x,y]\n' +
-      '  node host.mjs serve --profile <profile-dir> [--plugins a,b] [--disabled x,y]\n'
+      '                      [--host-modules d1,d2] [--auto-stub-services]\n' +
+      '                      [--apply-timeout <ms>] [--quiet-plugin-stderr]\n' +
+      '  node host.mjs serve --profile <profile-dir> [--plugins a,b] [--disabled x,y]\n' +
+      '                      [--host-modules d1,d2] [--auto-stub-services]\n' +
+      '                      [--apply-timeout <ms>] [--quiet-plugin-stderr]\n'
   );
   process.exitCode = 2;
 }
 
 main().catch((err) => {
-  process.stderr.write(`[dsh-bridge] fatal: ${truncateReason(err, 2000)}\n`);
+  hostStderr(`[dsh-bridge] fatal: ${truncateReason(err, 2000)}\n`);
   process.exitCode = 1;
 });
