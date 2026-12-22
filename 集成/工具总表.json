@@ -1,8 +1,16 @@
 {
   "repo": "lightplugin",
   "generated_by": "lightplugin/集成/生成全量挂载.py",
-  "plugin_count": 75,
+  "plugin_count": 76,
   "plugins": {
+    "DSH插件桥": {
+      "tools": [
+        "DSH桥状态",
+        "DSH桥同步",
+        "DSH桥安装"
+      ],
+      "tool_count": 3
+    },
     "MCP桥接": {
       "tools": [
         "MCP工具清单同步",
@@ -539,5 +547,5 @@
   "conflict_count": 0,
   "empty_properties_list": {},
   "empty_properties_list_count": 0,
-  "total_tools_registered": 156
+  "total_tools_registered": 159
 }
