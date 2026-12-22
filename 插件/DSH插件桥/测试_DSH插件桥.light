@@ -3,7 +3,7 @@
 # 运行：python 运行.py 插件/DSH插件桥/测试_DSH插件桥.light
 # 全程使用 os.tmpdir() 下临时目录与假侧车脚本（Python 解释器冒充 node），不联网、不依赖真实 node。
 
-从 DSH插件桥 导入 配置路径, 默认profile路径, 默认配置, 读取配置, 写默认配置, 节点路径, 侧车路径, 侧车路径运行时, 探测侧车, 合并MCP条目, 有服务器条目, 同步核心, 自动接线, DSH桥状态, DSH桥同步, DSH桥安装, 挂载
+从 DSH插件桥 导入 配置路径, 默认profile路径, 默认配置, 读取配置, 写默认配置, 节点路径, 侧车路径, 侧车路径运行时, 侧车参数, 探测侧车, 合并MCP条目, 有服务器条目, 同步核心, 自动接线, DSH桥状态, DSH桥同步, DSH桥安装, 挂载
 从 工具 导入 工具注册表
 从 JSON 导入 解析JSON, 序列化JSON
 从 环境 导入 获取环境变量, 设置环境变量, 删除环境变量
@@ -23,6 +23,21 @@
 段落 断言为假(值, 标签):
   如果 值 != 假:
     抛出 新建 错误("断言为假失败 [" + 标签 + "]")
+
+段落 串接(列表):
+  设 出 为 ""
+  遍历 项 之 列表:
+    如果 长(出) > 0:
+      设 出 为 出 + "|"
+    设 出 为 出 + 转字符串(项)
+  返回 出
+
+段落 计数项(列表, 值):
+  设 数 为 0
+  遍历 项 之 列表:
+    如果 项 == 值:
+      设 数 为 数 + 1
+  返回 数
 
 段落 主:
   # ---------------- 0. 准备隔离环境 ----------------
@@ -61,6 +76,10 @@
   断言相等(读缺["配置"]["serverName"], "dsh", "默认 serverName=dsh")
   断言相等(读缺["配置"]["plugins"], 空, "默认 plugins=空")
   断言相等(读缺["配置"]["disabled"], [], "默认 disabled=[]")
+  断言相等(读缺["配置"]["hostModules"], [], "默认 hostModules=[]")
+  断言相等(读缺["配置"]["autoStubServices"], 真, "默认 autoStubServices=真")
+  断言相等(读缺["配置"]["applyTimeoutMs"], 8000, "默认 applyTimeoutMs=8000")
+  断言相等(读缺["配置"]["quietPluginStderr"], 假, "默认 quietPluginStderr=假")
 
   写入文件(配置测试, "{坏 JSON")
   设 读坏 为 读取配置(配置测试)
@@ -77,6 +96,29 @@
   断言相等(读好["配置"]["profile"], 默认profile路径(), "profile 缺键应回落默认")
   断言相等(读好["配置"]["disabled"], [], "disabled 缺键应回落空表")
   断言相等(读好["配置"]["plugins"], 空, "plugins 缺键应回落 空")
+  断言相等(读好["配置"]["hostModules"], [], "旧配置缺 hostModules 应回落 []")
+  断言相等(读好["配置"]["autoStubServices"], 真, "旧配置缺 autoStubServices 应回落真")
+  断言相等(读好["配置"]["applyTimeoutMs"], 8000, "旧配置缺 applyTimeoutMs 应回落 8000")
+  断言相等(读好["配置"]["quietPluginStderr"], 假, "旧配置缺 quietPluginStderr 应回落假")
+
+  # 新字段读回 + 非法值回落
+  设 全量 为 ["enabled": 真, "profile": "/tmp/p", "plugins": ["a"], "disabled": ["b"], "serverName": "dsh",
+               "hostModules": ["/tmp/h1", "/tmp/h2"], "autoStubServices": 假, "applyTimeoutMs": 5000, "quietPluginStderr": 真]
+  写入文件(配置测试, 序列化JSON(全量, 2) + "\n")
+  设 读全 为 读取配置(配置测试)
+  断言为真(读全["ok"], "全量配置应 ok")
+  断言相等(读全["配置"]["hostModules"], ["/tmp/h1", "/tmp/h2"], "hostModules 读回")
+  断言相等(读全["配置"]["autoStubServices"], 假, "autoStubServices 读回假")
+  断言相等(读全["配置"]["applyTimeoutMs"], 5000, "applyTimeoutMs 读回 5000")
+  断言相等(读全["配置"]["quietPluginStderr"], 真, "quietPluginStderr 读回真")
+
+  设 坏新 为 ["enabled": 真, "profile": "/tmp/p", "hostModules": "oops", "autoStubServices": "yes", "applyTimeoutMs": 0, "quietPluginStderr": 1]
+  写入文件(配置测试, 序列化JSON(坏新, 2) + "\n")
+  设 读坏新 为 读取配置(配置测试)
+  断言相等(读坏新["配置"]["hostModules"], [], "非法 hostModules 回落 []")
+  断言相等(读坏新["配置"]["autoStubServices"], 真, "非法 autoStubServices 回落真")
+  断言相等(读坏新["配置"]["applyTimeoutMs"], 8000, "applyTimeoutMs<=0 回落 8000")
+  断言相等(读坏新["配置"]["quietPluginStderr"], 假, "非法 quietPluginStderr 回落假")
 
   # ---------------- 3. 合并MCP条目 ----------------
   设 m1 为 连接路径(基, "m1", "mcp.json")
@@ -124,6 +166,65 @@
   设 rb2 为 合并MCP条目(m坏2, "dsh", "C:/node.exe", 参1)
   断言为假(rb2["ok"], "损坏 JSON mcp 文件应拒绝")
   断言相等(读取文件(m坏2), "{not json", "损坏 JSON 原文件不得覆盖")
+
+  # ---------------- 3.5 侧车参数 统一构造（顺序固定） ----------------
+  设 档A档 为 绝对路径(连接路径(基, "prof_a"))
+  设 档基 为 默认配置()
+  档基["profile"] 为 档A档
+  设 参默 为 侧车参数(档基)
+  断言相等(长(参默), 5, "默认参数应为 5 项")
+  断言相等(参默[0], "--profile", "默认参数[0]")
+  断言相等(参默[1], 档A档, "默认参数[1] profile 绝对路径")
+  断言相等(参默[2], "--auto-stub-services", "默认参数含 --auto-stub-services")
+  断言相等(参默[3], "--apply-timeout", "默认参数含 --apply-timeout")
+  断言相等(参默[4], "8000", "默认 apply-timeout 8000")
+  断言相等(计数项(参默, "--profile"), 1, "--profile 只出现一次")
+  断言为假(字符串包含(串接(参默), "--plugins"), "默认不带 --plugins")
+  断言为假(字符串包含(串接(参默), "--disabled"), "默认不带 --disabled")
+  断言为假(字符串包含(串接(参默), "--host-modules"), "默认不带 --host-modules")
+  断言为假(字符串包含(串接(参默), "--quiet-plugin-stderr"), "默认不带 --quiet-plugin-stderr")
+
+  设 模1 为 绝对路径(连接路径(基, "hm1"))
+  设 模2 为 绝对路径(连接路径(基, "hm2"))
+  设 档全 为 默认配置()
+  档全["profile"] 为 档A档
+  档全["plugins"] 为 ["p1", "p2"]
+  档全["disabled"] 为 ["d1"]
+  档全["hostModules"] 为 [模1, 模2, ""]
+  档全["autoStubServices"] 为 假
+  档全["applyTimeoutMs"] 为 2500
+  档全["quietPluginStderr"] 为 真
+  设 参全 为 侧车参数(档全)
+  断言相等(长(参全), 11, "全量参数应为 11 项")
+  断言相等(参全[0], "--profile", "全量[0]")
+  断言相等(参全[1], 档A档, "全量[1] 绝对 profile")
+  断言相等(参全[2], "--plugins", "全量[2]")
+  断言相等(参全[3], "p1,p2", "全量[3] 逗号插件")
+  断言相等(参全[4], "--disabled", "全量[4]")
+  断言相等(参全[5], "d1", "全量[5] 逗号禁用")
+  断言相等(参全[6], "--host-modules", "全量[6]")
+  断言相等(参全[7], 模1 + "," + 模2, "全量[7] hostModules 规范化去空")
+  断言相等(参全[8], "--apply-timeout", "全量[8]")
+  断言相等(参全[9], "2500", "全量[9] applyTimeoutMs 整数串")
+  断言相等(参全[10], "--quiet-plugin-stderr", "全量[10]")
+  断言为假(字符串包含(串接(参全), "--auto-stub-services"), "autoStubServices=假 不得带开关")
+  断言相等(计数项(参全, "--profile"), 1, "全量 --profile 只出现一次")
+
+  # applyTimeoutMs=0（非正数）不传；autoStubServices 真时才传
+  设 档零 为 默认配置()
+  档零["profile"] 为 档A档
+  档零["applyTimeoutMs"] 为 0
+  设 参零 为 侧车参数(档零)
+  断言为假(字符串包含(串接(参零), "--apply-timeout"), "applyTimeoutMs=0 不应带 --apply-timeout")
+  断言为真(字符串包含(串接(参零), "--auto-stub-services"), "autoStubServices=真 应带开关")
+
+  # 相对 hostModules 也转成绝对路径
+  设 档相 为 默认配置()
+  档相["profile"] 为 档A档
+  档相["hostModules"] 为 ["hm_rel"]
+  设 参相 为 侧车参数(档相)
+  断言相等(参相[2], "--host-modules", "相对 hostModules 参数位")
+  断言相等(参相[3], 绝对路径("hm_rel"), "相对 hostModules 应转绝对路径")
 
   # ---------------- 4. 挂载注册：3 工具；配置不存在时不写 mcp.json ----------------
   断言为假(文件存在(mcp路径), "准备：mcp.json 尚不存在")
@@ -173,8 +274,9 @@ data = {
   "protocol": 1,
   "profile": profile,
   "argv": args,
+  "hostModules": ["/fake/hostmods"],
   "plugins": [
-    {"name": "dsh-text-stats", "version": "0.1.0", "status": "loaded", "reason": "", "tools": ["text_stats"]},
+    {"name": "dsh-text-stats", "version": "0.1.0", "status": "loaded", "reason": "", "tools": ["text_stats"], "stubbedServices": ["credentials"]},
     {"name": "dsh-needs-llm", "version": "0.1.0", "status": "skipped", "reason": "missing_service:llm", "tools": []}
   ],
   "tools": [
@@ -203,6 +305,26 @@ print(json.dumps(data, ensure_ascii=False))'
   断言为真(字符串包含(串参, "|--plugins|dsh-text-stats"), "应传 --plugins 逗号列表: " + 串参)
   断言为真(字符串包含(串参, "|--disabled|dsh-noisy"), "应传 --disabled 逗号列表: " + 串参)
 
+  # 探测侧车 直接接收完整配置 dict：新开关全部透传，--profile 只出现一次
+  设 档探 为 默认配置()
+  档探["profile"] 为 绝对路径(profile目录)
+  档探["plugins"] 为 ["dsh-text-stats"]
+  档探["disabled"] 为 ["dsh-noisy"]
+  设 模探 为 绝对路径(连接路径(基, "hm_probe"))
+  档探["hostModules"] 为 [模探]
+  档探["autoStubServices"] 为 真
+  档探["applyTimeoutMs"] 为 3000
+  档探["quietPluginStderr"] 为 真
+  设 探全 为 探测侧车(py, 假侧车, 档探)
+  断言为真(探全["ok"], "配置 dict 探测应 ok")
+  设 探全参 为 探全["argv"]
+  设 探全串 为 串接(探全参)
+  断言为真(字符串包含(探全串, "|--host-modules|" + 模探), "probe 应传 --host-modules: " + 探全串)
+  断言为真(字符串包含(探全串, "|--auto-stub-services|"), "probe 应传 --auto-stub-services: " + 探全串)
+  断言为真(字符串包含(探全串, "|--apply-timeout|3000"), "probe 应传 --apply-timeout 3000: " + 探全串)
+  断言为真(字符串包含(探全串, "|--quiet-plugin-stderr"), "probe 应传 --quiet-plugin-stderr: " + 探全串)
+  断言相等(计数项(探全参, "--profile"), 1, "probe --profile 只出现一次")
+
   设 坏侧车 为 连接路径(基, "bad_sidecar.py")
   写入文件(坏侧车, "print('not-json')\n")
   设 探坏 为 探测侧车(py, 坏侧车, profile目录)
@@ -213,7 +335,9 @@ print(json.dumps(data, ensure_ascii=False))'
 
   # 写配置，走同步
   设 cfg路径 为 连接路径(基, "dsh-bridge.json")
-  设 配置对象 为 ["enabled": 真, "profile": profile目录, "plugins": ["dsh-text-stats"], "disabled": ["dsh-noisy"], "serverName": "dsh"]
+  设 模同步 为 绝对路径(连接路径(基, "hostmods"))
+  设 配置对象 为 ["enabled": 真, "profile": profile目录, "plugins": ["dsh-text-stats"], "disabled": ["dsh-noisy"], "serverName": "dsh",
+                   "hostModules": [模同步], "autoStubServices": 真, "applyTimeoutMs": 5000, "quietPluginStderr": 真]
   写入文件(cfg路径, 序列化JSON(配置对象, 2) + "\n")
   设置环境变量("DSH_BRIDGE_CONFIG", cfg路径)
   设置环境变量("DSH_BRIDGE_SIDECAR", 假侧车)
@@ -242,6 +366,13 @@ print(json.dumps(data, ensure_ascii=False))'
     设 参数串 为 参数串 + "|" + 转字符串(项)
   断言为真(字符串包含(参数串, "|--plugins|dsh-text-stats"), "同步参数应含 --plugins: " + 参数串)
   断言为真(字符串包含(参数串, "|--disabled|dsh-noisy"), "同步参数应含 --disabled: " + 参数串)
+  断言为真(字符串包含(参数串, "|--host-modules|" + 模同步), "同步参数应含 --host-modules: " + 参数串)
+  断言为真(字符串包含(参数串, "|--auto-stub-services|"), "同步参数应含 --auto-stub-services: " + 参数串)
+  断言为真(字符串包含(参数串, "|--apply-timeout|5000"), "同步参数应含 --apply-timeout 5000: " + 参数串)
+  断言为真(字符串包含(参数串, "|--quiet-plugin-stderr"), "同步参数应含 --quiet-plugin-stderr: " + 参数串)
+  断言相等(计数项(参数, "--profile"), 1, "同步参数 --profile 只出现一次")
+  断言相等(同步结果["hostModules"][0], "/fake/hostmods", "同步结果透出 hostModules")
+  断言相等(同步结果["插件状态"][0]["stubbedServices"][0], "credentials", "同步插件状态透出 stubbedServices")
 
   # 状态工具：配置存在、mcp 条目存在、可用且 probe 成功
   设 状态出1 为 注册表.登记表["DSH桥状态"]["execute"](空参)
@@ -253,6 +384,9 @@ print(json.dumps(data, ensure_ascii=False))'
   断言为真(状态摘要1["probe"]["ok"], "状态 probe 应 ok")
   断言相等(状态摘要1["probe"]["插件已加载"], 1, "probe 插件已加载数")
   断言相等(状态摘要1["probe"]["插件跳过"], 1, "probe 插件跳过数")
+  断言相等(状态摘要1["hostModules"][0], "/fake/hostmods", "状态摘要透出 hostModules")
+  断言相等(状态摘要1["probe"]["hostModules"][0], "/fake/hostmods", "状态 probe 摘要透出 hostModules")
+  断言相等(状态摘要1["probe"]["插件状态"][0]["stubbedServices"][0], "credentials", "状态 probe 插件状态透出 stubbedServices")
 
   # ---------------- 7. 同步：配置缺失时写默认配置 ----------------
   设 cfg2 为 连接路径(基, "dsh-bridge2.json")
@@ -263,6 +397,10 @@ print(json.dumps(data, ensure_ascii=False))'
   设 默认回读 为 解析JSON(读取文件(cfg2))
   断言相等(默认回读["enabled"], 真, "默认配置 enabled=真")
   断言相等(默认回读["serverName"], "dsh", "默认配置 serverName=dsh")
+  断言相等(默认回读["hostModules"], [], "默认配置 hostModules=[]")
+  断言相等(默认回读["autoStubServices"], 真, "默认配置 autoStubServices=真")
+  断言相等(默认回读["applyTimeoutMs"], 8000, "默认配置 applyTimeoutMs=8000")
+  断言相等(默认回读["quietPluginStderr"], 假, "默认配置 quietPluginStderr=假")
 
   # ---------------- 8. 自动接线：enabled=true 时挂载即合并；enabled=false 不写 ----------------
   设置环境变量("DSH_BRIDGE_CONFIG", cfg路径)
@@ -288,6 +426,13 @@ print(json.dumps(data, ensure_ascii=False))'
     设 自动后 为 解析JSON(读取文件(临时mcp2))
     断言相等(自动后["mcpServers"][0]["name"], "dsh", "自动接线条目名应为 dsh")
     断言相等(自动后["mcpServers"][0]["args"][1], "serve", "自动接线 args[1] 应为 serve")
+    设 自动参数 为 自动后["mcpServers"][0]["args"]
+    设 自动参串 为 串接(自动参数)
+    断言为真(字符串包含(自动参串, "|--host-modules|" + 模同步), "自动接线 args 应含 --host-modules: " + 自动参串)
+    断言为真(字符串包含(自动参串, "|--auto-stub-services|"), "自动接线 args 应含 --auto-stub-services: " + 自动参串)
+    断言为真(字符串包含(自动参串, "|--apply-timeout|5000"), "自动接线 args 应含 --apply-timeout 5000: " + 自动参串)
+    断言为真(字符串包含(自动参串, "|--quiet-plugin-stderr"), "自动接线 args 应含 --quiet-plugin-stderr: " + 自动参串)
+    断言相等(计数项(自动参数, "--profile"), 1, "自动接线 --profile 只出现一次")
   否则:
     断言为假(文件存在(临时mcp2), "无 node 时挂载应零副作用")
 
