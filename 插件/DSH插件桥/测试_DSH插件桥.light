@@ -1,0 +1,296 @@
+# 测试_DSH插件桥.light —— DSH插件桥 纯逻辑 + 假 node 夹具自测
+#
+# 运行：python 运行.py 插件/DSH插件桥/测试_DSH插件桥.light
+# 全程使用 os.tmpdir() 下临时目录与假侧车脚本（Python 解释器冒充 node），不联网、不依赖真实 node。
+
+从 DSH插件桥 导入 配置路径, 默认profile路径, 默认配置, 读取配置, 写默认配置, 节点路径, 侧车路径, 侧车路径运行时, 探测侧车, 合并MCP条目, 有服务器条目, 同步核心, 自动接线, DSH桥状态, DSH桥同步, DSH桥安装, 挂载
+从 工具 导入 工具注册表
+从 JSON 导入 解析JSON, 序列化JSON
+从 环境 导入 获取环境变量, 设置环境变量, 删除环境变量
+从 系统接口 导入 临时目录, 连接路径, 绝对路径, 创建目录
+从 外部命令 导入 命令存在
+从 内置核心系统 导入 随机UUID
+从 内置核心字符串 导入 结尾
+
+段落 断言相等(实际, 期望, 标签):
+  如果 实际 != 期望:
+    抛出 新建 错误("断言失败 [" + 标签 + "]: 实际=" + 转字符串(实际) + " 期望=" + 转字符串(期望))
+
+段落 断言为真(值, 标签):
+  如果 值 != 真:
+    抛出 新建 错误("断言为真失败 [" + 标签 + "]")
+
+段落 断言为假(值, 标签):
+  如果 值 != 假:
+    抛出 新建 错误("断言为假失败 [" + 标签 + "]")
+
+段落 主:
+  # ---------------- 0. 准备隔离环境 ----------------
+  设 原根 为 获取环境变量("HARNESS_ROOT", "")
+  设 空参 为 {}
+  设 基 为 连接路径(临时目录(), "dsh_bridge_t_" + 随机UUID())
+  创建目录(基)
+  设 mcp路径 为 连接路径(基, "mcp.json")
+  设置环境变量("HARNESS_MCP_CONFIG", mcp路径)
+  设置环境变量("DSH_BRIDGE_CONFIG", 连接路径(基, "不存在", "dsh-bridge.json"))
+  删除环境变量("DSH_BRIDGE_NODE")
+  删除环境变量("DSH_BRIDGE_SIDECAR")
+
+  # ---------------- 1. 默认 profile 拼接 ----------------
+  删除环境变量("HARNESS_ROOT")
+  设 p1 为 默认profile路径()
+  断言为真(结尾(p1, "web"), "默认 profile 应以 web 结尾: " + p1)
+  断言为真(字符串包含(p1, "profiles"), "默认 profile 应含 profiles: " + p1)
+  设 测试根 为 连接路径(基, "rootx")
+  设置环境变量("HARNESS_ROOT", 测试根)
+  设 期望档 为 绝对路径(连接路径(连接路径(测试根, "profiles"), "web"))
+  断言相等(默认profile路径(), 期望档, "HARNESS_ROOT 覆盖默认 profile")
+  # 恢复
+  如果 原根 != "" 且 原根 != 空:
+    设置环境变量("HARNESS_ROOT", 原根)
+  否则:
+    删除环境变量("HARNESS_ROOT")
+
+  # ---------------- 2. 配置读取默认回落 / 损坏 JSON 不覆盖 ----------------
+  设 配置测试 为 连接路径(基, "cfg", "dsh-bridge.json")
+  创建目录(连接路径(基, "cfg"))
+  设 读缺 为 读取配置(配置测试)
+  断言为真(读缺["ok"], "缺文件读取应 ok")
+  断言为假(读缺["存在"], "缺文件 存在 应为假")
+  断言相等(读缺["配置"]["enabled"], 真, "默认 enabled=真")
+  断言相等(读缺["配置"]["serverName"], "dsh", "默认 serverName=dsh")
+  断言相等(读缺["配置"]["plugins"], 空, "默认 plugins=空")
+  断言相等(读缺["配置"]["disabled"], [], "默认 disabled=[]")
+
+  写入文件(配置测试, "{坏 JSON")
+  设 读坏 为 读取配置(配置测试)
+  断言为假(读坏["ok"], "损坏 JSON 应 ok=假")
+  断言为真(长(读坏["错误"]) > 0, "损坏 JSON 应有可读错误")
+  断言相等(读取文件(配置测试), "{坏 JSON", "损坏 JSON 不得被覆盖")
+
+  设 部分 为 ["enabled": 假, "serverName": "mydsh"]
+  写入文件(配置测试, 序列化JSON(部分, 2) + "\n")
+  设 读好 为 读取配置(配置测试)
+  断言为真(读好["ok"], "合法部分配置应 ok")
+  断言相等(读好["配置"]["enabled"], 假, "enabled 读回为假")
+  断言相等(读好["配置"]["serverName"], "mydsh", "serverName 读回")
+  断言相等(读好["配置"]["profile"], 默认profile路径(), "profile 缺键应回落默认")
+  断言相等(读好["配置"]["disabled"], [], "disabled 缺键应回落空表")
+  断言相等(读好["配置"]["plugins"], 空, "plugins 缺键应回落 空")
+
+  # ---------------- 3. 合并MCP条目 ----------------
+  设 m1 为 连接路径(基, "m1", "mcp.json")
+  设 参1 为 ["host.mjs", "serve", "--profile", "C:/p"]
+  设 r1 为 合并MCP条目(m1, "dsh", "C:/node.exe", 参1)
+  断言为真(r1["ok"], "新建 mcp.json 应 ok: " + 序列化JSON(r1))
+  断言为真(r1["变化"], "新建应变化")
+  断言为真(文件存在(m1), "mcp.json 应已创建")
+  设 内容1 为 读取文件(m1)
+  断言相等(内容1[长(内容1) - 1], "\n", "mcp.json 应带尾换行")
+  设 d1 为 解析JSON(内容1)
+  断言相等(d1["mcpServers"][0]["name"], "dsh", "新条目 name 应为 dsh")
+  断言相等(d1["mcpServers"][0]["command"], "C:/node.exe", "新条目 command")
+  断言相等(d1["mcpServers"][0]["args"][1], "serve", "新条目 args[1] 应为 serve")
+
+  # 保留其它 server / 同名替换 / 保留顶层其它键
+  设 已有 为 ["mcpServers": [["name": "other", "command": "C:/other.exe", "args": []], ["name": "dsh", "command": "old", "args": ["x"]]], "extra": 1]
+  写入文件(m1, 序列化JSON(已有, 2) + "\n")
+  设 r2 为 合并MCP条目(m1, "dsh", "C:/node.exe", 参1)
+  断言为真(r2["ok"], "已有文件合并应 ok")
+  断言为真(r2["变化"], "替换旧 dsh 条目应变化")
+  设 d2 为 解析JSON(读取文件(m1))
+  断言相等(长(d2["mcpServers"]), 2, "保留 other 并替换 dsh，总数不变")
+  断言相等(d2["mcpServers"][0]["name"], "other", "其它 server 保留")
+  断言相等(d2["mcpServers"][1]["command"], "C:/node.exe", "dsh 条目被替换")
+  断言相等(d2["extra"], 1, "保留其它顶层字段")
+
+  # 二次调用幂等：无变化、不落盘
+  设 内容前 为 读取文件(m1)
+  设 r3 为 合并MCP条目(m1, "dsh", "C:/node.exe", 参1)
+  断言为真(r3["ok"], "二次合并应 ok")
+  断言为假(r3["变化"], "二次合并应幂等（变化=假）")
+  断言相等(读取文件(m1), 内容前, "二次合并文件内容不得变化")
+
+  # 坏结构拒绝且不覆盖
+  设 m坏 为 连接路径(基, "m_bad.json")
+  写入文件(m坏, 序列化JSON(["mcpServers": "oops"], 2) + "\n")
+  设 坏前 为 读取文件(m坏)
+  设 rb 为 合并MCP条目(m坏, "dsh", "C:/node.exe", 参1)
+  断言为假(rb["ok"], "mcpServers 非数组应拒绝")
+  断言相等(读取文件(m坏), 坏前, "坏结构不得覆盖原文件")
+
+  设 m坏2 为 连接路径(基, "m_bad2.json")
+  写入文件(m坏2, "{not json")
+  设 rb2 为 合并MCP条目(m坏2, "dsh", "C:/node.exe", 参1)
+  断言为假(rb2["ok"], "损坏 JSON mcp 文件应拒绝")
+  断言相等(读取文件(m坏2), "{not json", "损坏 JSON 原文件不得覆盖")
+
+  # ---------------- 4. 挂载注册：3 工具；配置不存在时不写 mcp.json ----------------
+  断言为假(文件存在(mcp路径), "准备：mcp.json 尚不存在")
+  设 注册表 为 新建 工具注册表()
+  挂载(注册表)
+  断言为真(注册表.登记表.包含("DSH桥状态"), "DSH桥状态 应注册")
+  断言为真(注册表.登记表.包含("DSH桥同步"), "DSH桥同步 应注册")
+  断言为真(注册表.登记表.包含("DSH桥安装"), "DSH桥安装 应注册")
+  断言为假(文件存在(mcp路径), "配置不存在时挂载不得写 mcp.json")
+
+  # 状态工具：缺配置也不崩
+  设 状态出0 为 注册表.登记表["DSH桥状态"]["execute"](空参)
+  断言为假(状态出0["isError"], "状态工具不应报错")
+  设 状态摘要0 为 解析JSON(状态出0["content"])
+  断言为假(状态摘要0["配置存在"], "状态应报配置不存在")
+
+  # 安装工具：空规格 → isError
+  设 装空 为 注册表.登记表["DSH桥安装"]["execute"](空参)
+  断言为真(装空["isError"], "空规格安装应报错")
+
+  # ---------------- 5. 侧车路径纯函数 ----------------
+  设 假根 为 连接路径(基, "fake_plugin_root")
+  设 算侧车 为 侧车路径("", 假根)
+  断言相等(算侧车, 绝对路径(连接路径(连接路径(连接路径(连接路径(假根, "插件"), "DSH插件桥"), "sidecar"), "host.mjs")), "侧车路径应拼到 host.mjs")
+  # LIGHTPLUGIN 能定位到当前 lightplugin 根（真实存在 插件/DSH插件桥 目录）
+  设置环境变量("LIGHTPLUGIN", "G:/dswork/duan-light-merge/lightplugin")
+  设 算侧车2 为 侧车路径("", "")
+  断言为真(结尾(算侧车2, "host.mjs"), "LIGHTPLUGIN 回退应得到 host.mjs: " + 算侧车2)
+  断言为真(字符串包含(算侧车2, "DSH插件桥"), "侧车路径应含 DSH插件桥: " + 算侧车2)
+
+  # ---------------- 6. 探测侧车 / 同步（假 node 脚本夹具）----------------
+  设 py 为 获取环境变量("HARNESS_PY", "")
+  如果 py == "" 或 py == 空:
+    设 py 为 获取环境变量("Python", "")
+  如果 py == "" 或 py == 空:
+    设 py 为 "python"
+  断言为真(文件存在(py), "应能定位 Python 解释器作为假 node: " + py)
+
+  设 假侧车 为 连接路径(基, "fake_sidecar.py")
+  设 假源码 为 'import json, sys
+args = sys.argv[1:]
+profile = ""
+if "--profile" in args:
+    profile = args[args.index("--profile") + 1]
+data = {
+  "ok": True,
+  "protocol": 1,
+  "profile": profile,
+  "argv": args,
+  "plugins": [
+    {"name": "dsh-text-stats", "version": "0.1.0", "status": "loaded", "reason": "", "tools": ["text_stats"]},
+    {"name": "dsh-needs-llm", "version": "0.1.0", "status": "skipped", "reason": "missing_service:llm", "tools": []}
+  ],
+  "tools": [
+    {"name": "text_stats", "description": "stats", "inputSchema": {"type": "object", "properties": {}}, "plugin": "dsh-text-stats"}
+  ],
+  "errors": []
+}
+print(json.dumps(data, ensure_ascii=False))'
+  写入文件(假侧车, 假源码 + "\n")
+
+  设 profile目录 为 连接路径(基, "profile_web")
+  创建目录(profile目录)
+  设置环境变量("DSH_BRIDGE_CONFIG", 连接路径(基, "不存在", "dsh-bridge.json"))
+  设 探参插件 为 ["dsh-text-stats"]
+  设 探参禁用 为 ["dsh-noisy"]
+  设 探1 为 探测侧车(py, 假侧车, profile目录, 探参插件, 探参禁用)
+  断言为真(探1["ok"], "探测应 ok")
+  断言相等(探1["tools"][0]["name"], "text_stats", "探测工具名")
+  断言相等(探1["profile"], 绝对路径(profile目录), "探测 profile 应传绝对路径")
+  设 参表 为 探1["argv"]
+  断言为真(字符串包含(参表[0], "probe"), "argv 首项应为 probe")
+  设 串参 为 ""
+  遍历 项 之 参表:
+    设 串参 为 串参 + "|" + 转字符串(项)
+  断言为真(字符串包含(串参, "|--profile|"), "argv 应含 --profile: " + 串参)
+  断言为真(字符串包含(串参, "|--plugins|dsh-text-stats"), "应传 --plugins 逗号列表: " + 串参)
+  断言为真(字符串包含(串参, "|--disabled|dsh-noisy"), "应传 --disabled 逗号列表: " + 串参)
+
+  设 坏侧车 为 连接路径(基, "bad_sidecar.py")
+  写入文件(坏侧车, "print('not-json')\n")
+  设 探坏 为 探测侧车(py, 坏侧车, profile目录)
+  断言为假(探坏["ok"], "非 JSON 输出应 ok=假")
+  断言为真(长(探坏["原始输出"]) > 0, "失败应带原始输出")
+  设 探空 为 探测侧车("", 假侧车, profile目录)
+  断言为假(探空["ok"], "空节点应失败不崩")
+
+  # 写配置，走同步
+  设 cfg路径 为 连接路径(基, "dsh-bridge.json")
+  设 配置对象 为 ["enabled": 真, "profile": profile目录, "plugins": ["dsh-text-stats"], "disabled": ["dsh-noisy"], "serverName": "dsh"]
+  写入文件(cfg路径, 序列化JSON(配置对象, 2) + "\n")
+  设置环境变量("DSH_BRIDGE_CONFIG", cfg路径)
+  设置环境变量("DSH_BRIDGE_SIDECAR", 假侧车)
+  设置环境变量("DSH_BRIDGE_NODE", py)
+  设置环境变量("HARNESS_MCP_CONFIG", mcp路径)
+
+  设 同步出 为 注册表.登记表["DSH桥同步"]["execute"](空参)
+  断言为假(同步出["isError"], "同步工具应成功: " + 转字符串(同步出["content"]))
+  设 同步结果 为 解析JSON(同步出["content"])
+  断言为真(同步结果["ok"], "同步结果 ok")
+  断言相等(同步结果["工具数"], 1, "同步工具数应为 1")
+  断言相等(同步结果["工具名"][0], "text_stats", "同步工具名")
+  断言相等(同步结果["配置路径"], 绝对路径(cfg路径), "同步配置路径")
+  断言为真(文件存在(mcp路径), "同步应写出 mcp.json")
+  设 合并后 为 解析JSON(读取文件(mcp路径))
+  设 条目 为 合并后["mcpServers"][0]
+  断言相等(条目["name"], "dsh", "mcp 条目 name=dsh")
+  断言相等(条目["command"], py, "mcp 条目 command=节点路径")
+  设 参数 为 条目["args"]
+  断言相等(参数[0], 假侧车, "args[0] 应为侧车路径")
+  断言相等(参数[1], "serve", "args[1] 应为 serve")
+  断言相等(参数[2], "--profile", "args[2] 应为 --profile")
+  断言相等(参数[3], 绝对路径(profile目录), "args[3] 应为绝对 profile")
+  设 参数串 为 ""
+  遍历 项 之 参数:
+    设 参数串 为 参数串 + "|" + 转字符串(项)
+  断言为真(字符串包含(参数串, "|--plugins|dsh-text-stats"), "同步参数应含 --plugins: " + 参数串)
+  断言为真(字符串包含(参数串, "|--disabled|dsh-noisy"), "同步参数应含 --disabled: " + 参数串)
+
+  # 状态工具：配置存在、mcp 条目存在、可用且 probe 成功
+  设 状态出1 为 注册表.登记表["DSH桥状态"]["execute"](空参)
+  断言为假(状态出1["isError"], "状态工具不应报错")
+  设 状态摘要1 为 解析JSON(状态出1["content"])
+  断言为真(状态摘要1["配置存在"], "状态应报配置存在")
+  断言为真(状态摘要1["mcp条目存在"], "状态应报 mcp 条目存在")
+  断言为真(状态摘要1["可用"], "状态应报可用")
+  断言为真(状态摘要1["probe"]["ok"], "状态 probe 应 ok")
+  断言相等(状态摘要1["probe"]["插件已加载"], 1, "probe 插件已加载数")
+  断言相等(状态摘要1["probe"]["插件跳过"], 1, "probe 插件跳过数")
+
+  # ---------------- 7. 同步：配置缺失时写默认配置 ----------------
+  设 cfg2 为 连接路径(基, "dsh-bridge2.json")
+  设置环境变量("DSH_BRIDGE_CONFIG", cfg2)
+  设 同步出2 为 注册表.登记表["DSH桥同步"]["execute"](空参)
+  断言为假(同步出2["isError"], "配置缺失同步应成功")
+  断言为真(文件存在(cfg2), "同步应写出默认配置")
+  设 默认回读 为 解析JSON(读取文件(cfg2))
+  断言相等(默认回读["enabled"], 真, "默认配置 enabled=真")
+  断言相等(默认回读["serverName"], "dsh", "默认配置 serverName=dsh")
+
+  # ---------------- 8. 自动接线：enabled=true 时挂载即合并；enabled=false 不写 ----------------
+  设置环境变量("DSH_BRIDGE_CONFIG", cfg路径)
+  设置环境变量("DSH_BRIDGE_SIDECAR", 假侧车)
+  设置环境变量("DSH_BRIDGE_NODE", py)
+  设置环境变量("HARNESS_MCP_CONFIG", mcp路径)
+  # 8a. enabled=false → 零副作用
+  设 停用配置 为 ["enabled": 假, "profile": profile目录, "plugins": 空, "disabled": [], "serverName": "dsh"]
+  写入文件(cfg路径, 序列化JSON(停用配置, 2) + "\n")
+  设 临时mcp 为 连接路径(基, "mcp_disabled.json")
+  设置环境变量("HARNESS_MCP_CONFIG", 临时mcp)
+  设 注册表2 为 新建 工具注册表()
+  挂载(注册表2)
+  断言为假(文件存在(临时mcp), "enabled=false 时挂载不得写 mcp.json")
+  # 8b. enabled=true 且 命令存在("node") → 自动合并
+  写入文件(cfg路径, 序列化JSON(配置对象, 2) + "\n")
+  设 临时mcp2 为 连接路径(基, "mcp_autowire.json")
+  设置环境变量("HARNESS_MCP_CONFIG", 临时mcp2)
+  设 注册表3 为 新建 工具注册表()
+  挂载(注册表3)
+  如果 命令存在("node") == 真:
+    断言为真(文件存在(临时mcp2), "enabled=true 且 node 存在时挂载应自动写 mcp.json")
+    设 自动后 为 解析JSON(读取文件(临时mcp2))
+    断言相等(自动后["mcpServers"][0]["name"], "dsh", "自动接线条目名应为 dsh")
+    断言相等(自动后["mcpServers"][0]["args"][1], "serve", "自动接线 args[1] 应为 serve")
+  否则:
+    断言为假(文件存在(临时mcp2), "无 node 时挂载应零副作用")
+
+  打印 "测试_DSH插件桥 全部通过"
+
+主()
