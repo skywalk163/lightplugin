@@ -1,0 +1,6 @@
+{
+  "name": "dsh-text-stats",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "index.js"
+}
