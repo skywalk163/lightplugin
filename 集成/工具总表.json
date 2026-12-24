@@ -15,9 +15,10 @@
       "tools": [
         "jepa_health",
         "jepa_embed_image",
-        "jepa_similarity"
+        "jepa_similarity",
+        "jepa_search_similar"
       ],
-      "tool_count": 3
+      "tool_count": 4
     },
     "MCP桥接": {
       "tools": [
@@ -555,5 +556,5 @@
   "conflict_count": 0,
   "empty_properties_list": {},
   "empty_properties_list_count": 0,
-  "total_tools_registered": 162
+  "total_tools_registered": 163
 }

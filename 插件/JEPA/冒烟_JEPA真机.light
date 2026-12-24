@@ -1,0 +1,115 @@
+# 冒烟_JEPA真机.light —— JEPA 真机冒烟入口（仓库内可重复运行，自包含，不依赖 lightharness 总入口）
+#
+# 用法：
+#   python 运行.py 插件/JEPA/冒烟_JEPA真机.light
+#   JEPA_URL=http://127.0.0.1:8080 \
+#   JEPA_SMOKE_IMAGE_A=/path/a.jpg JEPA_SMOKE_IMAGE_B=/path/b.jpg \
+#   python3 运行.py 插件/JEPA/冒烟_JEPA真机.light
+#
+# 环境变量：
+#   JEPA_URL             jepa-server 地址，默认 http://127.0.0.1:8080
+#   JEPA_SMOKE_IMAGE_A   第一张真实图片，默认 /home/workbuddy/jepa.cpp/tests/fixtures/media/coco_000000000139.jpg
+#   JEPA_SMOKE_IMAGE_B   第二张真实图片，默认 /home/workbuddy/jepa.cpp/tests/fixtures/media/coco_000000000285.jpg
+#
+# 行为：
+#   1. jepa_health 不可达（连接失败/超时/非 2xx）→ 打印 `JEPA_SMOKE SKIP: <原因>` 并以 0 退出（无服务不算失败）；
+#   2. 可达 → 断言 embed_dim=384；两图各跑 jepa_embed_image（维度 384、向量库落盘 2 条）；
+#      jepa_similarity 同图 == 1.0、异图 != 1.0（允许负值，保留 -1~1 原始余弦）；
+#   3. 全部通过 → 打印 `JEPA_SMOKE PASS` 退出 0；任一断言失败 → 打印 `JEPA_SMOKE FAIL: <原因>` 非零退出。
+#
+# 数据根用进程独占临时目录，结束后清理，不污染 ~/.lightharness。
+# 仅用光明标准库写回终端/文件（不依赖插件运行器的 __main__ 返回值）：输出走内建 打印。
+
+从 JEPA 导入 重置配置, 设置数据根, 解析地址, 读取全部记录
+从 JEPA 导入 jepa_health处理, jepa_embed_image处理, jepa_similarity处理
+从 文件系统 导入 创建目录, 删除目录, 目录存在, 文件存在, 路径连接
+从 系统接口 导入 临时目录, 进程ID, 退出
+从 环境 导入 获取环境变量
+从 字符串处理 导入 去空格, 子串位置
+从 数学 导入 绝对值
+
+设 默认图A 为 "/home/workbuddy/jepa.cpp/tests/fixtures/media/coco_000000000139.jpg"
+设 默认图B 为 "/home/workbuddy/jepa.cpp/tests/fixtures/media/coco_000000000285.jpg"
+
+段落 断言为真(值, 原因):
+  如果 值 != 真:
+    抛出 新建 错误(原因)
+
+段落 清理(根):
+  尝试:
+    如果 目录存在(根) == 真:
+      删除目录(根)
+  捕获 异常 _清:
+    设 _忽略 为 0
+
+段落 解析相似度(内容):
+  设 前缀 为 "JEPA 图像相似度："
+  设 起 为 子串位置(内容, 前缀)
+  如果 起 < 0:
+    抛出 新建 错误("相似度输出缺少前缀：" + 内容)
+  设 余 为 内容[起 + 长(前缀):长(内容)]
+  设 尾 为 子串位置(余, "（")
+  如果 尾 < 0:
+    抛出 新建 错误("相似度输出缺少口径括号：" + 内容)
+  返回 转浮点(去空格(余[0:尾]))
+
+段落 主:
+  设 测试根 为 路径连接(临时目录(), "jepa_smoke_" + 转字符串(进程ID()))
+  如果 目录存在(测试根) == 真:
+    清理(测试根)
+  重置配置()
+  设置数据根(测试根)
+  创建目录(测试根)
+  设 地址 为 解析地址()
+  设 图A 为 获取环境变量("JEPA_SMOKE_IMAGE_A", 默认图A)
+  设 图B 为 获取环境变量("JEPA_SMOKE_IMAGE_B", 默认图B)
+  打印 "JEPA_SMOKE 配置：地址=" + 地址 + "，图A=" + 图A + "，图B=" + 图B
+  尝试:
+    # 1. health 预检：不可达/超时/非 2xx → SKIP（退出码 0）
+    设 健康 为 jepa_health处理({})
+    如果 健康["isError"] == 真:
+      设 原因 为 健康["content"]
+      如果 子串位置(原因, "不可达") >= 0 或 子串位置(原因, "超时") >= 0 或 子串位置(原因, "非 2xx") >= 0:
+        打印 "JEPA_SMOKE SKIP: " + 原因
+        清理(测试根)
+        退出(0)
+      抛出 新建 错误("health 失败且非不可达类：" + 原因)
+    打印 "JEPA_SMOKE 步骤1 health: " + 健康["content"]
+    断言为真(子串位置(健康["content"], "embed_dim=384") >= 0, "health 摘要应含 embed_dim=384")
+
+    # 2. 两图真实嵌入
+    设 嵌A 为 jepa_embed_image处理(["路径": 图A])
+    断言为真(嵌A["isError"] == 假, "图A embed 失败：" + 嵌A["content"])
+    断言为真(子串位置(嵌A["content"], "维度=384") >= 0, "图A 维度应 384：" + 嵌A["content"])
+    打印 "JEPA_SMOKE 步骤2 图A: " + 嵌A["content"]
+    设 嵌B 为 jepa_embed_image处理(["路径": 图B])
+    断言为真(嵌B["isError"] == 假, "图B embed 失败：" + 嵌B["content"])
+    断言为真(子串位置(嵌B["content"], "维度=384") >= 0, "图B 维度应 384：" + 嵌B["content"])
+    打印 "JEPA_SMOKE 步骤2 图B: " + 嵌B["content"]
+    设 记录数 为 长(读取全部记录())
+    断言为真(记录数 == 2, "向量库应落盘 2 条记录，实际 " + 转字符串(记录数))
+
+    # 3. 同图相似度 == 1.0
+    设 同图 为 jepa_similarity处理(["图A": 图A, "图B": 图A])
+    断言为真(同图["isError"] == 假, "同图相似度失败：" + 同图["content"])
+    设 同值 为 解析相似度(同图["content"])
+    断言为真(绝对值(同值 - 1.0) < 0.000001, "同图相似度应 == 1.0，实际 " + 转字符串(同值))
+    打印 "JEPA_SMOKE 步骤3 同图相似度=" + 转字符串(同值)
+
+    # 4. 异图相似度 != 1.0（允许负值，不再要求 0~1）
+    设 异图 为 jepa_similarity处理(["图A": 图A, "图B": 图B])
+    断言为真(异图["isError"] == 假, "异图相似度失败：" + 异图["content"])
+    设 异值 为 解析相似度(异图["content"])
+    断言为真(绝对值(异值 - 1.0) > 0.000001, "异图相似度应 != 1.0，实际 " + 转字符串(异值))
+    断言为真(异值 >= -1.0 且 异值 <= 1.0, "异图相似度应在 -1~1，实际 " + 转字符串(异值))
+    打印 "JEPA_SMOKE 步骤4 异图相似度=" + 转字符串(异值)
+
+    打印 "JEPA_SMOKE PASS"
+    清理(测试根)
+    退出(0)
+  捕获 异常 e:
+    打印 "JEPA_SMOKE FAIL: " + 转字符串(e)
+    清理(测试根)
+    退出(1)
+
+主()
