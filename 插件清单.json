@@ -924,6 +924,17 @@
       "depends": [
         "语音转文字"
       ]
+    },
+    {
+      "id": 76,
+      "name": "JEPA",
+      "dir": "插件/JEPA",
+      "dsh_package": "(无；外部 jepa.cpp 0.5.0 HTTP 服务)",
+      "priority": "P1",
+      "batch": 13,
+      "status": "done",
+      "capability": "同机 jepa-server 视觉向量：jepa_health / jepa_embed_image（384 维 + 落盘）/ jepa_similarity（0~1 余弦）",
+      "gap": "依赖 127.0.0.1:8080 的 jepa-server（无鉴权、仅回环）；尚未接入 集成/生产挂载.light 与 集成/工具总表.json（卡片文件域不含）"
     }
   ],
   "datasets": {
